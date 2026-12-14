@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="CodexMonitor"
+APP_NAME="CodexTool"
 BUILD_DIR="$DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 DESKTOP_APP="$HOME/Desktop/$APP_NAME.app"
@@ -113,13 +113,24 @@ clang -O2 -fobjc-arc -framework Cocoa "$BUILD_DIR/make_icon.m" -o "$BUILD_DIR/ma
 iconutil -c icns "$ICONSET" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET" "$BUILD_DIR/make_icon" "$BUILD_DIR/make_icon.m"
 
-# Compile main binary
-clang -O2 -fobjc-arc \
+# Compile Universal binary (Apple Silicon + Intel) if supported, otherwise native arch
+if clang -O2 -fobjc-arc \
+  -arch arm64 -arch x86_64 \
   -framework Cocoa \
   -framework Foundation \
   -framework QuartzCore \
   "$DIR/src/CodexMenuBar.m" \
-  -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+  -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME" 2>/dev/null; then
+  echo "Compiled Universal binary (arm64 + x86_64)"
+else
+  clang -O2 -fobjc-arc \
+    -framework Cocoa \
+    -framework Foundation \
+    -framework QuartzCore \
+    "$DIR/src/CodexMenuBar.m" \
+    -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+  echo "Compiled native architecture binary"
+fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -127,21 +138,21 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key>
-  <string>CodexMonitor</string>
+  <string>CodexTool</string>
   <key>CFBundleIdentifier</key>
-  <string>com.codextool.CodexMonitor</string>
+  <string>com.codextool.CodexTool</string>
   <key>CFBundleName</key>
-  <string>CodexMonitor</string>
+  <string>CodexTool</string>
   <key>CFBundleDisplayName</key>
-  <string>Codex 监控</string>
+  <string>CodexTool</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleVersion</key>
-  <string>2.1.0</string>
+  <string>1.0.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.1.0</string>
+  <string>1.0.0</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
 </dict>
