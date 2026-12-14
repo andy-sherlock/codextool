@@ -12,7 +12,7 @@
 
 ## 普通用户怎么用（免开终端，推荐）
 
-1. 打开右侧 **[Releases](https://github.com/andy-sherlock/codextool/releases/latest)** 页面，下载 **`CodexTool-v1.0.0-macOS-universal.dmg`**（同时支持 Apple Silicon M 芯片与 Intel Mac）。
+1. 打开右侧 **[Releases](https://github.com/andy-sherlock/codextool/releases/latest)** 页面，下载最新的 **`CodexTool-v1.0.1-macOS-universal.dmg`**（同时支持 Apple Silicon M 芯片与 Intel Mac）。
 2. 双击打开 `.dmg` 安装包，把 **`CodexTool`** 拖进旁边的 **Applications（应用程序）** 文件夹（也可以直接拖到桌面）。
 3. **首次打开**：由于开源工具未购买苹果付费公证，首次请**右键点击 `CodexTool` → 选择「打开」**（或在「系统设置 → 隐私与安全性」里点「仍要打开」），之后每次直接双击即可启动。
 4. 抬头看屏幕顶部刘海左侧即可看到实时速度与压缩次数；把鼠标滑到刘海或黑条上会自动展开完整卡片。

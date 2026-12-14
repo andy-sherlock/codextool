@@ -17,6 +17,8 @@
 @property (nonatomic, assign) NSInteger outputTokens;
 @property (nonatomic, assign) NSInteger reasoningTokens;
 @property (nonatomic, assign) double durationSec;
+@property (nonatomic, assign) double waitSec;
+@property (nonatomic, assign) BOOL isPureWriteSegment;
 - (double)tokensPerSec;
 @end
 @implementation TurnSpeed
@@ -49,7 +51,8 @@
 - (NSNumber *)contextPercent;
 - (NSNumber *)cacheHitPercent;
 - (TurnSpeed *)latestSpeed;
-- (NSNumber *)avgRecentSpeed;
+- (NSNumber *)avgRecentPureSpeed;
+- (NSNumber *)avgRecentEndToEndSpeed;
 @end
 
 @implementation SessionSummary
@@ -77,19 +80,40 @@
     return @(pct);
 }
 - (TurnSpeed *)latestSpeed {
+    // Prefer the latest pure-write turn if available, otherwise fallback to latest turn
+    for (NSInteger i = (NSInteger)self.speeds.count - 1; i >= 0; i--) {
+        if (self.speeds[(NSUInteger)i].isPureWriteSegment) {
+            return self.speeds[(NSUInteger)i];
+        }
+    }
     return self.speeds.lastObject;
 }
-- (NSNumber *)avgRecentSpeed {
-    if (self.speeds.count == 0) return nil;
-    NSUInteger start = (self.speeds.count > 5) ? (self.speeds.count - 5) : 0;
+- (NSNumber *)avgRecentPureSpeed {
     NSInteger totalOut = 0;
     double totalSec = 0.0;
-    for (NSUInteger i = start; i < self.speeds.count; i++) {
-        TurnSpeed *t = self.speeds[i];
+    NSInteger count = 0;
+    for (NSInteger i = (NSInteger)self.speeds.count - 1; i >= 0 && count < 5; i--) {
+        TurnSpeed *t = self.speeds[(NSUInteger)i];
+        if (!t.isPureWriteSegment) continue;
         totalOut += t.outputTokens;
         totalSec += t.durationSec;
+        count++;
     }
-    if (totalSec <= 0.0) return nil;
+    if (count == 0 || totalSec <= 0.0) return nil;
+    return @((double)totalOut / totalSec);
+}
+- (NSNumber *)avgRecentEndToEndSpeed {
+    NSInteger totalOut = 0;
+    double totalSec = 0.0;
+    NSInteger count = 0;
+    for (NSInteger i = (NSInteger)self.speeds.count - 1; i >= 0 && count < 5; i--) {
+        TurnSpeed *t = self.speeds[(NSUInteger)i];
+        if (t.isPureWriteSegment) continue;
+        totalOut += t.outputTokens;
+        totalSec += t.durationSec;
+        count++;
+    }
+    if (count == 0 || totalSec <= 0.0) return nil;
     return @((double)totalOut / totalSec);
 }
 @end
@@ -288,6 +312,8 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
     NSNumber *rateLimitUsedPercent = nil;
 
     NSDate *pendingStartTime = nil;
+    NSDate *firstReasoningEndTime = nil;
+    NSDate *lastModelOutputTime = nil;
     BOOL inAssistantGeneration = NO;
 
     NSString *content = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nil];
@@ -334,6 +360,8 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
                         ev.preInputTokens = preIn;
                         [compactions addObject:ev];
                         pendingStartTime = ts;
+                        firstReasoningEndTime = nil;
+                        lastModelOutputTime = nil;
                         inAssistantGeneration = NO;
                     }
 
@@ -344,22 +372,44 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
                     if ([payloadType isEqualToString:@"message"]) {
                         NSString *role = [payload[@"role"] isKindOfClass:[NSString class]] ? payload[@"role"] : nil;
                         if ([role isEqualToString:@"user"]) {
-                            if (ts) { pendingStartTime = ts; inAssistantGeneration = NO; }
+                            if (ts) {
+                                pendingStartTime = ts;
+                                firstReasoningEndTime = nil;
+                                lastModelOutputTime = nil;
+                                inAssistantGeneration = NO;
+                            }
                         } else if ([role isEqualToString:@"assistant"]) {
                             inAssistantGeneration = YES;
+                            if (ts) lastModelOutputTime = ts;
                         }
                     } else if ([payloadType isEqualToString:@"custom_tool_call_output"] ||
                                [payloadType isEqualToString:@"function_call_output"]) {
-                        if (ts) { pendingStartTime = ts; inAssistantGeneration = NO; }
-                    } else if ([payloadType isEqualToString:@"reasoning"] ||
-                               [payloadType isEqualToString:@"custom_tool_call"] ||
+                        if (ts) {
+                            pendingStartTime = ts;
+                            firstReasoningEndTime = nil;
+                            lastModelOutputTime = nil;
+                            inAssistantGeneration = NO;
+                        }
+                    } else if ([payloadType isEqualToString:@"reasoning"]) {
+                        inAssistantGeneration = YES;
+                        if (ts) {
+                            if (!firstReasoningEndTime) firstReasoningEndTime = ts;
+                            lastModelOutputTime = ts;
+                        }
+                    } else if ([payloadType isEqualToString:@"custom_tool_call"] ||
                                [payloadType isEqualToString:@"function_call"]) {
                         inAssistantGeneration = YES;
+                        if (ts) lastModelOutputTime = ts;
                     }
 
                 } else if ([type isEqualToString:@"event_msg"]) {
                     if ([payloadType isEqualToString:@"task_started"]) {
-                        if (ts) { pendingStartTime = ts; inAssistantGeneration = NO; }
+                        if (ts) {
+                            pendingStartTime = ts;
+                            firstReasoningEndTime = nil;
+                            lastModelOutputTime = nil;
+                            inAssistantGeneration = NO;
+                        }
                     } else if ([payloadType isEqualToString:@"token_count"]) {
                         NSDictionary *info = [payload[@"info"] isKindOfClass:[NSDictionary class]] ? payload[@"info"] : nil;
                         if (info) {
@@ -392,19 +442,50 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
                         if (inp > 0) inputTokens = inp;
                         cachedInputTokens = DictInt(usage, @"cached_input_tokens");
 
-                        if (ts && outTok > 0 && pendingStartTime) {
-                            double dur = [ts timeIntervalSinceDate:pendingStartTime];
-                            if (dur >= 0.05 && dur <= 600.0) {
+                        // 1) Skip tiny housekeeping tool-call turns (< 40 output tokens)
+                        // 2) End timer at last model output event (excluding post-call local command execution)
+                        // 3) If reasoning was tiny (< 20% of output) and followed by a clear write phase,
+                        //    isolate the pure writing phase to exclude server queue / TTFT wait
+                        if (ts && outTok >= 40 && pendingStartTime) {
+                            NSDate *endTime = (lastModelOutputTime && [lastModelOutputTime timeIntervalSinceDate:pendingStartTime] > 0.05)
+                                ? lastModelOutputTime
+                                : ts;
+                            double totalDur = [endTime timeIntervalSinceDate:pendingStartTime];
+                            if (totalDur >= 0.05 && totalDur <= 600.0) {
+                                NSInteger effectiveTokens = outTok;
+                                double effectiveDur = totalDur;
+                                double waitSec = 0.0;
+                                BOOL pureWrite = NO;
+
+                                if (firstReasoningEndTime &&
+                                    [endTime timeIntervalSinceDate:firstReasoningEndTime] >= 0.5 &&
+                                    reasonTok >= 0 &&
+                                    (outTok - reasonTok) >= 40 &&
+                                    ((double)reasonTok / (double)outTok) < 0.20) {
+                                    double writeDur = [endTime timeIntervalSinceDate:firstReasoningEndTime];
+                                    double preWait = [firstReasoningEndTime timeIntervalSinceDate:pendingStartTime];
+                                    if (preWait > 1.0 && writeDur >= 0.5) {
+                                        effectiveTokens = outTok - reasonTok;
+                                        effectiveDur = writeDur;
+                                        waitSec = preWait;
+                                        pureWrite = YES;
+                                    }
+                                }
+
                                 TurnSpeed *sp = [[TurnSpeed alloc] init];
-                                sp.timestamp = ts;
-                                sp.outputTokens = outTok;
+                                sp.timestamp = endTime;
+                                sp.outputTokens = effectiveTokens;
                                 sp.reasoningTokens = reasonTok;
-                                sp.durationSec = dur;
+                                sp.durationSec = effectiveDur;
+                                sp.waitSec = waitSec;
+                                sp.isPureWriteSegment = pureWrite;
                                 [speeds addObject:sp];
                             }
                         }
                     }
                     if (ts) pendingStartTime = ts;
+                    firstReasoningEndTime = nil;
+                    lastModelOutputTime = nil;
                     inAssistantGeneration = NO;
                 }
             }
@@ -1007,22 +1088,30 @@ static const CGFloat kExpandedHeight = 356.0;
         self.compactionListLabel.stringValue = [lines componentsJoinedByString:@"\n"];
     }
 
-    // Speed lines (avg + up to 3 recent turns)
+    // Speed lines (strictly separated metrics: never mix pure-write and end-to-end averages)
     if (s.speeds.count == 0) {
         self.speedListLabel.stringValue = @"本会话暂无可统计轮次";
     } else {
         NSMutableArray<NSString *> *lines = [NSMutableArray array];
-        NSNumber *avg = [s avgRecentSpeed];
-        if (avg) {
-            [lines addObject:[NSString stringWithFormat:@"近 5 轮均速：%.1f t/s", avg.doubleValue]];
+        NSNumber *pureAvg = [s avgRecentPureSpeed];
+        NSNumber *e2eAvg = [s avgRecentEndToEndSpeed];
+        if (pureAvg) {
+            [lines addObject:[NSString stringWithFormat:@"近 5 轮净写均速：%.1f t/s", pureAvg.doubleValue]];
+        } else if (e2eAvg) {
+            [lines addObject:[NSString stringWithFormat:@"近 5 轮含等待均速：%.1f t/s", e2eAvg.doubleValue]];
         }
         NSInteger end = (NSInteger)s.speeds.count - 1;
         NSInteger begin = MAX(0, end - 2);
         for (NSInteger i = end; i >= begin; i--) {
             TurnSpeed *turn = s.speeds[(NSUInteger)i];
             NSString *tStr = [LocalTimeFormatter() stringFromDate:turn.timestamp];
-            [lines addObject:[NSString stringWithFormat:@"%@  输出 %@ tok / %.1fs → %.1f t/s",
-                              tStr, FormatTokens(turn.outputTokens), turn.durationSec, [turn tokensPerSec]]];
+            if (turn.isPureWriteSegment && turn.waitSec >= 1.0) {
+                [lines addObject:[NSString stringWithFormat:@"%@  净写 %@ tok/%.1fs → %.1f t/s (等%.0fs)",
+                                  tStr, FormatTokens(turn.outputTokens), turn.durationSec, [turn tokensPerSec], turn.waitSec]];
+            } else {
+                [lines addObject:[NSString stringWithFormat:@"%@  含等 %@ tok/%.1fs → %.1f t/s",
+                                  tStr, FormatTokens(turn.outputTokens), turn.durationSec, [turn tokensPerSec]]];
+            }
         }
         self.speedListLabel.stringValue = [lines componentsJoinedByString:@"\n"];
     }
@@ -1097,8 +1186,12 @@ int main(int argc, const char *argv[]) {
                     NSNumber *pct = [s contextPercent];
                     NSNumber *hit = [s cacheHitPercent];
                     TurnSpeed *sp = [s latestSpeed];
-                    NSNumber *avg = [s avgRecentSpeed];
-                    NSString *line = [NSString stringWithFormat:@"  [%@] %@ | ctx=%@/%@ (%@) | cache=%@ | compact=%ld | latest=%@ | avg5=%@ | file=%@",
+                    NSNumber *pureAvg = [s avgRecentPureSpeed];
+                    NSNumber *e2eAvg = [s avgRecentEndToEndSpeed];
+                    NSString *avgDesc = pureAvg
+                        ? [NSString stringWithFormat:@"pure5=%.1f t/s", pureAvg.doubleValue]
+                        : (e2eAvg ? [NSString stringWithFormat:@"e2e5=%.1f t/s", e2eAvg.doubleValue] : @"avg=--");
+                    NSString *line = [NSString stringWithFormat:@"  [%@] %@ | ctx=%@/%@ (%@) | cache=%@ | compact=%ld | latest=%@ | %@ | file=%@",
                                       s.projectName,
                                       s.modelName,
                                       FormatTokens(s.inputTokens),
@@ -1107,7 +1200,7 @@ int main(int argc, const char *argv[]) {
                                       hit ? [NSString stringWithFormat:@"%.1f%%", hit.doubleValue] : @"--%",
                                       (long)[s compactionCount],
                                       sp ? [NSString stringWithFormat:@"%.1f t/s", [sp tokensPerSec]] : @"-- t/s",
-                                      avg ? [NSString stringWithFormat:@"%.1f t/s", avg.doubleValue] : @"-- t/s",
+                                      avgDesc,
                                       s.fileName];
                     printf("%s\n", line.UTF8String);
                 }
