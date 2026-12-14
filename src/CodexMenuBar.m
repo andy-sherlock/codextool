@@ -27,6 +27,12 @@
 }
 @end
 
+typedef NS_ENUM(NSInteger, CodexTaskState) {
+    CodexTaskStateIdle = 0,
+    CodexTaskStateRunning = 1,
+    CodexTaskStateCompleted = 2,
+};
+
 @interface SessionSummary : NSObject
 @property (nonatomic, copy) NSString *sessionId;
 @property (nonatomic, copy) NSString *threadName;
@@ -43,6 +49,8 @@
 @property (nonatomic, assign) NSInteger maxWindowNumber;
 @property (nonatomic, strong) NSArray<TurnSpeed *> *speeds;
 @property (nonatomic, strong) NSNumber *rateLimitUsedPercent;
+@property (nonatomic, assign) CodexTaskState taskState;
+@property (nonatomic, assign) BOOL isInternalSubagent;
 @property (nonatomic, assign) unsigned long long fileSize;
 
 - (NSString *)shortId;
@@ -276,14 +284,16 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
         return [(NSDate *)b[@"mtime"] compare:(NSDate *)a[@"mtime"]];
     }];
 
-    NSUInteger count = MIN(limit, files.count);
-    NSMutableArray<SessionSummary *> *summaries = [NSMutableArray arrayWithCapacity:count];
-    for (NSUInteger i = 0; i < count; i++) {
+    NSUInteger scanLimit = MIN((NSUInteger)30, files.count);
+    NSMutableArray<SessionSummary *> *summaries = [NSMutableArray arrayWithCapacity:limit];
+    for (NSUInteger i = 0; i < scanLimit && summaries.count < limit; i++) {
         NSDictionary *entry = files[i];
         SessionSummary *s = [self parseFileURL:entry[@"url"]
                                          mtime:entry[@"mtime"]
                                           size:[entry[@"size"] unsignedLongLongValue]];
-        if (s) [summaries addObject:s];
+        if (s && !s.isInternalSubagent) {
+            [summaries addObject:s];
+        }
     }
     return summaries;
 }
@@ -295,6 +305,9 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
         // Refresh thread name if session_index.jsonl updated
         if (cached.sessionId.length > 0 && self.threadNamesById[cached.sessionId]) {
             cached.threadName = self.threadNamesById[cached.sessionId];
+        }
+        if (cached.taskState == CodexTaskStateRunning && [[NSDate date] timeIntervalSinceDate:mtime] > 600.0) {
+            cached.taskState = CodexTaskStateCompleted;
         }
         return cached;
     }
@@ -315,6 +328,8 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
     NSDate *firstReasoningEndTime = nil;
     NSDate *lastModelOutputTime = nil;
     BOOL inAssistantGeneration = NO;
+    CodexTaskState taskState = CodexTaskStateIdle;
+    BOOL isInternalSubagent = NO;
 
     NSString *content = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nil];
     if (content) {
@@ -341,6 +356,10 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
                         sid = payload[@"session_id"];
                     }
                     if (sid.length > 0) sessionId = sid;
+                    id srcObj = payload[@"source"];
+                    if ([srcObj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)srcObj objectForKey:@"subagent"] != nil) {
+                        isInternalSubagent = YES;
+                    }
                     NSString *cwd = [payload[@"cwd"] isKindOfClass:[NSString class]] ? payload[@"cwd"] : nil;
                     if (cwd.length > 0) projectName = cwd.lastPathComponent;
                     NSInteger cw = DictInt(payload, @"context_window");
@@ -404,12 +423,16 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
 
                 } else if ([type isEqualToString:@"event_msg"]) {
                     if ([payloadType isEqualToString:@"task_started"]) {
+                        taskState = CodexTaskStateRunning;
                         if (ts) {
                             pendingStartTime = ts;
                             firstReasoningEndTime = nil;
                             lastModelOutputTime = nil;
                             inAssistantGeneration = NO;
                         }
+                    } else if ([payloadType isEqualToString:@"task_complete"] ||
+                               [payloadType isEqualToString:@"turn_aborted"]) {
+                        taskState = CodexTaskStateCompleted;
                     } else if ([payloadType isEqualToString:@"token_count"]) {
                         NSDictionary *info = [payload[@"info"] isKindOfClass:[NSDictionary class]] ? payload[@"info"] : nil;
                         if (info) {
@@ -492,9 +515,19 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
         }
     }
 
+    // Guard against stale crashed sessions that never wrote task_complete (> 10 min idle)
+    if (taskState == CodexTaskStateRunning && [[NSDate date] timeIntervalSinceDate:mtime] > 600.0) {
+        taskState = CodexTaskStateCompleted;
+    }
+
+    NSString *resolvedThreadName = (sessionId.length > 0) ? (self.threadNamesById[sessionId] ?: @"") : @"";
+    if ([resolvedThreadName isEqualToString:@"Guardian review"]) {
+        isInternalSubagent = YES;
+    }
+
     SessionSummary *summary = [[SessionSummary alloc] init];
     summary.sessionId = sessionId;
-    summary.threadName = (sessionId.length > 0) ? (self.threadNamesById[sessionId] ?: @"") : @"";
+    summary.threadName = resolvedThreadName;
     summary.filePath = path;
     summary.fileName = url.lastPathComponent;
     summary.modifiedAt = mtime;
@@ -509,6 +542,8 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
     summary.maxWindowNumber = maxWindowNumber;
     summary.speeds = speeds;
     summary.rateLimitUsedPercent = rateLimitUsedPercent;
+    summary.taskState = taskState;
+    summary.isInternalSubagent = isInternalSubagent;
 
     self.cache[path] = summary;
     return summary;
@@ -553,11 +588,12 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
 @end
 
 @implementation NotchContainerView
+
 - (void)drawRect:(NSRect)dirtyRect {
     NSRect b = self.bounds;
     CGFloat r = self.expanded ? 18.0 : 12.0;
 
-    // Draw a pill with flat top edge hugging the screen top (notch style)
+    // Draw a clean black pill hugging the screen top (notch style)
     NSBezierPath *path = [NSBezierPath bezierPath];
     [path moveToPoint:NSMakePoint(0, b.size.height)];
     [path lineToPoint:NSMakePoint(0, r)];
@@ -584,6 +620,7 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
 @property (nonatomic, strong) NotchPanel *panel;
 @property (nonatomic, strong) NotchContainerView *containerView;
 @property (nonatomic, strong) NSView *collapsedBar;
+@property (nonatomic, strong) NSView *statusDotView;
 @property (nonatomic, strong) NSTextField *wingSpeedLabel;
 @property (nonatomic, strong) NSTextField *wingSepLabel;
 @property (nonatomic, strong) NSTextField *wingCompactLabel;
@@ -617,8 +654,8 @@ static NSString *TruncateTitle(NSString *str, NSUInteger maxLen) {
 
 @implementation AppDelegate
 
-static const CGFloat kLeftWingWidth = 144.0;
-static const CGFloat kFallbackCollapsedWidth = 144.0;
+static const CGFloat kLeftWingWidth = 148.0;
+static const CGFloat kFallbackCollapsedWidth = 148.0;
 static const CGFloat kFallbackCollapsedHeight = 30.0;
 static const CGFloat kExpandedWidth = 420.0;
 static const CGFloat kExpandedHeight = 356.0;
@@ -695,7 +732,7 @@ static const CGFloat kExpandedHeight = 356.0;
         return NSMakeRect(x, y, w, h);
     }
 
-    // Collapsed: extend ONLY to the left of the physical notch, flush with notch right & bottom
+    // Collapsed: extend ONLY to the left of physical notch, strictly flush with notch bottom & right
     CGFloat h = [self collapsedHeightForScreen:screen];
     CGFloat y = sf.origin.y + sf.size.height - h;
     if (@available(macOS 12.0, *)) {
@@ -721,12 +758,15 @@ static const CGFloat kExpandedHeight = 356.0;
 - (void)layoutCollapsedBar {
     NSRect cf = [self frameForExpanded:NO];
     self.collapsedBar.frame = NSMakeRect(0, 0, cf.size.width, cf.size.height);
+    CGFloat dotSize = 7.0;
+    CGFloat dotY = floor((cf.size.height - dotSize) / 2.0);
+    self.statusDotView.frame = NSMakeRect(13.0, dotY, dotSize, dotSize);
+
     CGFloat labelH = 16.0;
     CGFloat labelY = MAX(5.0, (cf.size.height - labelH) / 2.0 - 1.0);
-    // Render inside the left wing area (x: 10 .. kLeftWingWidth - 4)
-    self.wingSpeedLabel.frame = NSMakeRect(10.0, labelY, 72.0, labelH);
-    self.wingSepLabel.frame = NSMakeRect(82.0, labelY, 10.0, labelH);
-    self.wingCompactLabel.frame = NSMakeRect(92.0, labelY, 46.0, labelH);
+    self.wingSpeedLabel.frame = NSMakeRect(24.0, labelY, 64.0, labelH);
+    self.wingSepLabel.frame = NSMakeRect(89.0, labelY, 10.0, labelH);
+    self.wingCompactLabel.frame = NSMakeRect(99.0, labelY, 44.0, labelH);
 }
 
 - (void)setupWindow {
@@ -753,10 +793,17 @@ static const CGFloat kExpandedHeight = 356.0;
     self.containerView.expanded = NO;
     self.panel.contentView = self.containerView;
 
-    // Collapsed left-wing bar (extends only left of physical notch)
+    // Collapsed left-wing bar (status dot + speed + compaction count)
     self.collapsedBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, initialFrame.size.width, initialFrame.size.height)];
     self.collapsedBar.alphaValue = 1.0;
     [self.containerView addSubview:self.collapsedBar];
+
+    self.statusDotView = [[NSView alloc] initWithFrame:NSMakeRect(13.0, 12.0, 7.0, 7.0)];
+    self.statusDotView.wantsLayer = YES;
+    self.statusDotView.layer.cornerRadius = 3.5;
+    self.statusDotView.layer.backgroundColor = [NSColor colorWithWhite:0.45 alpha:1.0].CGColor;
+    self.statusDotView.hidden = YES;
+    [self.collapsedBar addSubview:self.statusDotView];
 
     self.wingSpeedLabel = [self makeLabel:11.5 weight:NSFontWeightSemibold color:[NSColor colorWithCalibratedRed:0.32 green:0.93 blue:0.58 alpha:1.0] mono:YES];
     self.wingSpeedLabel.alignment = NSTextAlignmentRight;
@@ -1008,9 +1055,39 @@ static const CGFloat kExpandedHeight = 356.0;
     [self updateUI];
 }
 
+- (void)updateStatusDotForState:(CodexTaskState)state {
+    if (state == CodexTaskStateIdle) {
+        self.statusDotView.hidden = YES;
+        [self.statusDotView.layer removeAllAnimations];
+        return;
+    }
+    self.statusDotView.hidden = NO;
+    if (state == CodexTaskStateRunning) {
+        // Green dot = task running
+        self.statusDotView.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.92 blue:0.48 alpha:1.0].CGColor;
+        if (![self.statusDotView.layer animationForKey:@"dotPulse"]) {
+            CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
+            pulse.fromValue = @(1.0);
+            pulse.toValue = @(0.40);
+            pulse.duration = 1.2;
+            pulse.autoreverses = YES;
+            pulse.repeatCount = HUGE_VALF;
+            pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+            pulse.removedOnCompletion = NO;
+            [self.statusDotView.layer addAnimation:pulse forKey:@"dotPulse"];
+        }
+    } else {
+        // Red dot = task completed
+        [self.statusDotView.layer removeAnimationForKey:@"dotPulse"];
+        self.statusDotView.layer.opacity = 1.0;
+        self.statusDotView.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.98 green:0.30 blue:0.30 alpha:1.0].CGColor;
+    }
+}
+
 - (void)updateUI {
     SessionSummary *s = self.currentSummary;
     if (!s) {
+        [self updateStatusDotForState:CodexTaskStateIdle];
         self.wingSpeedLabel.stringValue = @"-- t/s";
         self.wingCompactLabel.stringValue = @"压 0";
         self.wingCompactLabel.textColor = [NSColor colorWithWhite:0.75 alpha:1.0];
@@ -1027,10 +1104,13 @@ static const CGFloat kExpandedHeight = 356.0;
         return;
     }
 
+    [self updateStatusDotForState:s.taskState];
+
     NSString *modeTag = (self.pinnedSessionPath == nil) ? @"自动" : @"固定";
+    NSString *stateTag = (s.taskState == CodexTaskStateRunning) ? @" · 运行中" : ((s.taskState == CodexTaskStateCompleted) ? @" · 已完成" : @"");
     self.headerTitleLabel.stringValue = [NSString stringWithFormat:@"%@（%@）", TruncateTitle([s displayTitle], 26), modeTag];
-    self.headerSubLabel.stringValue = [NSString stringWithFormat:@"%@ · %@ · 更新 %@",
-                                       s.projectName, s.modelName, [LocalTimeFormatter() stringFromDate:s.modifiedAt]];
+    self.headerSubLabel.stringValue = [NSString stringWithFormat:@"%@ · %@ · 更新 %@%@",
+                                       s.projectName, s.modelName, [LocalTimeFormatter() stringFromDate:s.modifiedAt], stateTag];
 
     NSNumber *pct = [s contextPercent];
     if (pct) {
